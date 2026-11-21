@@ -282,6 +282,7 @@ pengines:prepare_module(Module, swish, _Options) :-
 :- use_module(swish(lib/render/pic),	  []).
 
 :- use_module(library(pita)).
+:- use_module(library(pitaind)).
 :- use_module(library(mcintyre)).
 :- use_module(library(slipcover)).
 :- use_module(library(phil)).
