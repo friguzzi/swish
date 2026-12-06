@@ -50,8 +50,11 @@
 :- use_module(library(option)).
 :- use_module(library(apply)).
 :- use_module(library(broadcast)).
+:- use_module(library(http/http_session)).
 
 :- use_module('../config', []).
+:- use_module('../authenticate').
+:- use_module('../pep').
 
 :- multifile
     swish_config:login/2,
@@ -170,12 +173,22 @@ login_attr(Item, 'data-frame'(Frame)) :-
 %   The     predicate     reply_logged_in/1     calls     the     _hook_
 %   swish_config:reply_logged_in/1.   This   hook   is    provided   for
 %   interacting with a user profile manager.
+%
+%   If the request is part of a session, the session id is renewed,
+%   keeping the session data, to protect against session fixation.
 
 reply_logged_in(Options) :-
+    renew_session,
     swish_config:reply_logged_in(Options),
     !.
 reply_logged_in(Options) :-
     reply_logged_in_page(Options).
+
+renew_session :-
+    http_in_session(_),
+    !,
+    http_open_session(_, [renew(keep)]).
+renew_session.
 
 reply_logged_in_page(Options) :-
     reply_html_page(
@@ -308,8 +321,13 @@ current_user_info(Request, Info) :-
     swish_config:user_info(Request, _Server, UserInfo),
     (   swish_config:user_profile(Request, Profile)
     ->  copy_fields([identity_provider, auth_method, logout_url],
-                    UserInfo, Profile, Info)
-    ;   Info = UserInfo
+                    UserInfo, Profile, Info0)
+    ;   Info0 = UserInfo
+    ),
+    (   authenticate(Request, Identity),
+        unsandboxed(Identity)
+    ->  Info = Info0.put(unsandboxed, true)
+    ;   Info = Info0
     ).
 
 copy_fields([], _From, Dict, Dict).

@@ -68,6 +68,7 @@
 :- use_module(library(aggregate)).
 :- use_module(library(redis)).
 :- use_module(library(solution_sequences)).
+:- use_module(library(thread_pool)).
 
 :- use_module(storage).
 :- use_module(gitty).
@@ -137,10 +138,12 @@ start_chat(Request, Options) :-
     ),
     check_flooding(Session),
     http_parameters(Request,
-                    [ avatar(Avatar, [optional(true)]),
-                      nickname(NickName, [optional(true)]),
+                    [ avatar(Avatar0, [optional(true)]),
+                      nickname(NickName0, [optional(true)]),
                       reconnect(Token, [optional(true)])
                     ]),
+    client_avatar(Avatar0, Avatar),
+    client_nick_name(NickName0, NickName),
     extend_options([ avatar(Avatar),
                      nick_name(NickName),
                      reconnect(Token),
@@ -226,10 +229,10 @@ accept_chat_(Session, Options, WebSocket) :-
 	    },
     add_redis_consumer(Msg0, Msg),
     AckMsg = UserData.put(Msg),
+    add_redis_consumer(_{type:Reason, visitors:Visitors, wsid:WSID},
+                       JoinMsg),
     (   hub_send(WSID, json(AckMsg))
-    ->  must_succeed(chat_broadcast(UserData.put(_{type:Reason,
-                                                   visitors:Visitors,
-                                                   wsid:WSID}))),
+    ->  must_succeed(chat_broadcast(JoinMsg)),
         debug(chat(websocket), '~w (session ~p, wsid ~p)',
               [Reason, Session, WSID])
     ;   Reason = joined
@@ -904,6 +907,8 @@ reclaim_wsid_session(WSID) :-
 
 :- listen(http_session(end(SessionID, _Peer)),
           destroy_session_user(SessionID)).
+:- listen(http_session(renew(Old, New)),
+          renew_session_user(Old, New)).
 
 create_session_user(Session, TmpUser, UserData, _Options) :-
     session_user(Session, TmpUser),
@@ -914,6 +919,34 @@ create_session_user(Session, TmpUser, UserData, Options) :-
     get_visitor_data(UserData, Options),
     session_user_create(Session, TmpUser),
     visitor_data_set(TmpUser, UserData).
+
+%!  renew_session_user(+Old, +New) is det.
+%
+%   The session id changed from Old to   New (on login) while keeping the
+%   session data, including  swish_user/1  and   wsid/2.  Move  the
+%   websockets to the new session and remove   the  chat data from the
+%   old session, such that closing the   old  session does not destroy
+%   the visitor.
+
+renew_session_user(Old, New) :-
+    findall(WSID, wsid_session(WSID, Old), WSIDs),
+    forall(member(WSID, WSIDs),
+           wsid_session_move(WSID, Old, New)),
+    http_session_retractall(wsid(_,_), Old),
+    http_session_retractall(swish_user(_), Old).
+
+wsid_session_move(WSID, Old, New) :-
+    redis_key(session(WSID), Server, SessionKey),
+    !,
+    (   redis(Server, get(SessionKey), at(Consumer, Old))
+    ->  redis(Server, set(SessionKey, at(Consumer,New) as prolog))
+    ;   true
+    ).
+wsid_session_move(WSID, Old, New) :-
+    (   retract(wsid_session_db(WSID, Old))
+    ->  assertz(wsid_session_db(WSID, New))
+    ;   true
+    ).
 
 destroy_session_user(Session) :-
     forall(wsid_session(WSID, Session, _Token),
@@ -959,7 +992,8 @@ update_visitor_data(TmpUser, Data, Reason) :-
     (   visitor_data(TmpUser, Old)
     ;   Old = v{}
     ),
-    copy_profile([name,avatar,email], Data, Old, New),
+    copy_profile([name,avatar,email], Data, Old, New0),
+    New = New0.put(logged_in, true),
     set_visitor_data(TmpUser, New, Reason).
 update_visitor_data(TmpUser, _{name:Name}, 'set-nick-name') :-
     !,
@@ -1169,15 +1203,21 @@ add_user_details(Message, Enriched) :-
 %!  public_user_data(+UID, -Public:dict) is det.
 %
 %   True when Public provides the   information  we publically share
-%   about UID. This is currently the name and avatar.
+%   about UID. This is currently the name and avatar, and `anonymous`
+%   if the user is not logged in, such that clients can show that the
+%   name is not verified.
 
 public_user_data(UID, Public) :-
     visitor_data(UID, Data),
     (   _{name:Name, avatar:Avatar} :< Data
-    ->  Public = _{name:Name, avatar:Avatar}
+    ->  Public0 = _{name:Name, avatar:Avatar}
     ;   _{avatar:Avatar} :< Data
-    ->  Public = _{avatar:Avatar}
-    ;   Public = _{}
+    ->  Public0 = _{avatar:Avatar}
+    ;   Public0 = _{}
+    ),
+    (   Data.get(logged_in) == true
+    ->  Public = Public0
+    ;   Public = Public0.put(anonymous, true)
     ).
 
 %!  get_visitor_data(-Data:dict, +Options) is det.
@@ -1223,11 +1263,74 @@ visitor_property(Identity, Options, Name, Value) :-
     ;   noble_avatar_url(Avatar, Options),
         avatar_property(Avatar, generated, Name, Value)
     ).
+visitor_property(Identity, _, logged_in, true) :-
+    user_property(Identity, profile_id(_)).
 visitor_property(_, Options, anonymous_name, Name) :-
     option(nick_name(Name), Options).
 visitor_property(_, Options, anonymous_avatar, Avatar) :-
     option(avatar(Avatar), Options).
 
+
+%!  client_nick_name(?Name0, -Name) is det.
+%
+%   Validate a nick name provided by  the   client.  Name  is the name
+%   with normalized white space if Name0 is   text  of at most 32
+%   characters without control characters, and left unbound otherwise.
+
+client_nick_name(Name0, Name) :-
+    (   atom(Name0) ; string(Name0) ),
+    normalize_space(string(Name1), Name0),
+    string_length(Name1, Len),
+    Len > 0, Len =< 32,
+    \+ ( sub_atom(Name1, _, 1, _, C),
+         char_type(C, cntrl)
+       ),
+    !,
+    Name = Name1.
+client_nick_name(_, _).
+
+%!  wsid_logged_in(+WSID) is semidet.
+%
+%   True if the user of the websocket WSID is logged in.  Logged in
+%   users use the name from their profile.
+
+wsid_logged_in(WSID) :-
+    wsid_session(WSID, Session),
+    http_current_session(Session, profile_id(_)),
+    !.
+
+%!  client_avatar(?Avatar0, -Avatar) is det.
+%
+%   Validate the avatar provided by the  client.   Avatar  is  unified
+%   with Avatar0 if this is one of the  avatars we hand out to anonymous
+%   users (see noble_avatar_url/2) and left unbound otherwise. Other
+%   users receive this URL and the client  may fetch it and insert the
+%   result into the page.
+
+client_avatar(Avatar0, Avatar) :-
+    atom(Avatar0),
+    valid_client_avatar(Avatar0),
+    !,
+    Avatar = Avatar0.
+client_avatar(_, _).
+
+valid_client_avatar(Avatar) :-
+    http_absolute_location(swish('avatar/'), Dir0, []),
+    ensure_slash(Dir0, Dir),
+    atom_concat(Dir, File, Avatar),
+    noble_avatar_file_name(File).
+valid_client_avatar(Avatar) :-
+    http_absolute_location(icons('avatar.svg'), SVG, []),
+    atomic_list_concat([SVG, Num], '#', Avatar),
+    atom_number(Num, N),
+    integer(N),
+    N >= 0.
+
+ensure_slash(Dir0, Dir) :-
+    (   sub_atom(Dir0, _, _, 0, /)
+    ->  Dir = Dir0
+    ;   atom_concat(Dir0, /, Dir)
+    ).
 
 avatar_property(Avatar, _Source, avatar,        Avatar).
 avatar_property(_Avatar, Source, avatar_source, Source).
@@ -1237,7 +1340,14 @@ avatar_property(_Avatar, Source, avatar_source, Source).
                  *         NOBLE AVATAR         *
                  *******************************/
 
-:- http_handler(swish('avatar/'), reply_avatar, [id(avatar), prefix]).
+:- http_handler(swish('avatar/'), reply_avatar,
+                [id(avatar), prefix, spawn(swish_avatar)]).
+
+:- multifile thread_pool:create_pool/1.
+
+% Generating avatars is expensive. Limit the concurrency.
+thread_pool:create_pool(swish_avatar) :-
+    thread_pool_create(swish_avatar, 2, [backlog(20)]).
 
 %!  reply_avatar(+Request)
 %
@@ -1253,14 +1363,31 @@ avatar_property(_Avatar, Source, avatar_source, Source).
 reply_avatar(Request) :-
     cors_enable,
     option(path_info(Local), Request),
-    (   absolute_file_name(noble_avatar(Local), Path,
-                           [ access(read),
-                             file_errors(fail)
-                           ])
-    ->  true
-    ;   create_avatar(Local, Path)
-    ),
-    http_reply_file(Path, [unsafe(true)], Request).
+    (   noble_avatar_file_name(Local),
+        (   absolute_file_name(noble_avatar(Local), Path,
+                               [ access(read),
+                                 file_errors(fail)
+                               ])
+        ->  true
+        ;   catch(create_avatar(Local, Path), _, fail)
+        )
+    ->  http_reply_file(Path, [unsafe(true)], Request)
+    ;   http_404([], Request)
+    ).
+
+%!  noble_avatar_file_name(+Name) is semidet.
+%
+%   True when Name is a valid generated   avatar file name. These names
+%   consist  of  lowercase  letters  that  encode  the  components  (see
+%   create_avatar/2), followed by ``.png``. This test is required as the
+%   name is used to access the file system.
+
+noble_avatar_file_name(Name) :-
+    atom(Name),
+    file_name_extension(Base, png, Name),
+    atom_codes(Base, Codes),
+    Codes \== [],
+    forall(member(C, Codes), between(0'a, 0'z, C)).
 
 
 noble_avatar_url(HREF, Options) :-
@@ -1565,14 +1692,20 @@ json_message(Dict, WSID) :-
                },
     chat_broadcast(Message, gitty/File).
 json_message(Dict, WSID) :-
-    _{type: "set-nick-name", name:Name} :< Dict,
+    _{type: "set-nick-name", name:Name0} :< Dict,
     !,
-    wsid_visitor(WSID, Visitor),
-    update_visitor_data(Visitor, _{name:Name}, 'set-nick-name').
+    (   client_nick_name(Name0, Name),
+        nonvar(Name),
+        \+ wsid_logged_in(WSID),
+        wsid_visitor(WSID, Visitor)
+    ->  update_visitor_data(Visitor, _{name:Name}, 'set-nick-name')
+    ;   true
+    ).
 json_message(Dict, WSID) :-
     _{type: "chat-message", docid:DocID} :< Dict,
     !,
-    chat_add_user_id(WSID, Dict, Message),
+    client_chat_message(Dict, Dict1),
+    chat_add_user_id(WSID, Dict1, Message),
     (   forbidden(Message, DocID, Why)
     ->  hub_send(WSID, json(json{type:forbidden,
                                  action:chat_post,
@@ -1583,6 +1716,24 @@ json_message(Dict, WSID) :-
     ).
 json_message(Dict, _WSID) :-
     debug(chat(ignored), 'Ignoring JSON message ~p', [Dict]).
+
+%!  client_chat_message(+Dict0, -Dict) is det.
+%
+%   Only keep the fields of a chat message that a client may provide.
+%   Notably, `html` is only allowed  in   messages  generated  by the
+%   server (see chat_about/2) as the client renders it verbatim.
+
+client_chat_message(Dict0, Dict) :-
+    dict_pairs(Dict0, Tag, Pairs0),
+    include(client_chat_field, Pairs0, Pairs),
+    dict_pairs(Dict, Tag, Pairs).
+
+client_chat_field(type-_).
+client_chat_field(docid-_).
+client_chat_field(text-Text)       :- string(Text).
+client_chat_field(uuid-UUID)       :- string(UUID).
+client_chat_field(class-Class)     :- string(Class).
+client_chat_field(payload-Payload) :- is_list(Payload).
 
 dict_file_name(Dict, File) :-
     atom_string(File, Dict.get(file)).

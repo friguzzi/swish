@@ -86,6 +86,9 @@ var DEFAULT_USER_FIELDS = ["display_name", "email", "avatar"];
 	{ url: config.http.locations.user_info,
 	  data: {reason:why},
 	  success: function(obj) {
+	    window.swish = window.swish||{};
+	    window.swish.option = window.swish.option||{};
+	    window.swish.option.unsandboxed = !!(obj && obj.unsandboxed);
 	    if ( obj ) {
 	      config.swish.user = obj;
 	      elem.removeClass("login").addClass("logout");
@@ -259,6 +262,7 @@ var DEFAULT_USER_FIELDS = ["display_name", "email", "avatar"];
 	if ( user.logout_url ) {
 	  backend.ajax(
 	    { url: user.logout_url,
+	      type: "POST",
 	      success: function() {
 		elem.login('update', "logout_by_url");
 	      },

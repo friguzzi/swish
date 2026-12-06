@@ -49,6 +49,7 @@
 	    swish_css//0
 	  ]).
 :- use_module(library(http/http_open)).
+:- use_module(url_fetch).
 :- use_module(library(http/http_dispatch)).
 :- use_module(library(http/http_parameters)).
 :- use_module(library(http/http_header)).
@@ -560,13 +561,23 @@ swish_options(Options) -->
 		   window.swish = window.swish||{};
 		   window.swish.option = window.swish.option||{};
 		  |}),
-	swish_options([show_beware, preserve_state], Options).
+	swish_options([show_beware, preserve_state, unsandboxed], Options).
 
 swish_options([], _) --> [].
 swish_options([H|T], Options) -->
 	swish_option(H, Options),
 	swish_options(T, Options).
 
+swish_option(unsandboxed, Options) -->
+	!,
+	(   { option(identity(Auth), Options),
+	      unsandboxed(Auth)
+	    }
+	->  js_script({|javascript||
+		       window.swish.option.unsandboxed = true;
+		       |})
+	;   []
+	).
 swish_option(Name, Options) -->
 	{ Opt =.. [Name,Val],
 	  option(Opt, Options),
@@ -739,6 +750,7 @@ download_source(Source0, Source, Options) :-
 	).
 
 download_href(HREF, Source, Options) :-
+	url_fetch_options(FetchOptions),
 	option(timeout(TMO), Options, 10),
 	option(max_length(MaxLen), Options, 1_000_000),
 	catch(call_with_time_limit(
@@ -746,6 +758,7 @@ download_href(HREF, Source, Options) :-
 		  setup_call_cleanup(
 		      http_open(HREF, In,
 				[ cert_verify_hook(cert_accept_any)
+				| FetchOptions
 				]),
 		      read_source(In, MaxLen, Source, Options),
 		      close(In))),
